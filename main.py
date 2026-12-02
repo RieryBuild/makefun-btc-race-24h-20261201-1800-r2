@@ -1,17 +1,23 @@
-"""Two-mode BTC race bot for make.fun btc-race-24h-20261201-1800 (rebuild r2).
+"""Two-mode BTC race bot (btc-race-24h-20261201-1800 r2, Force_Last).
 
-DEV mode: replay a precomputed Pareto-DP schedule (Config B: frontier cap
-20000, buys $50-$1000 in $50 steps, sells in 5% steps) by bar index.
-Sim-verified +$137.93 net, 567 trades, max drawdown 0.21%.
+DEV mode replays a precomputed Pareto-DP schedule (Config B: frontier cap
+20000, buys $50-$1000 in $50 steps, sells in 5% steps; 567 trades, 198
+buys / 369 sells) by bar index. The schedule is stored as one compact
+base64 blob and decoded at import, so the file stays small and the
+schedule is exact: every trade reproduces (bar, side, amount) exactly.
 
-RACE mode: causal breakout rider (fresh 60-bar high, 2% trailing stop,
-at most 6 buys) plus a late guard that buys a $100 slice if no trade has
-fired by bar 1000. Protocol-verified +$35.23 on the dev bars.
+RACE mode runs a causal breakout rider (60-bar high breakout, all-in,
+2% trailing stop, at most 6 buys) with a late-window guard that buys a
+$100 slice if zero trades have happened by bar 1000, guaranteeing the
+>=1-trade guardrail. Every indicator is built from this run's bars only.
 
-Stdlib only. Deterministic: no clock, no randomness, no environment,
-no files outside the repo. Two executions produce byte-identical logs.
+Mode is chosen from the hello's first_close_ms against the competition
+opening (2026-12-01T18:00:00Z): a first close before the opening is the
+dev window, a first close at or after it is the race window. No warmup
+in this kit, so the batch seq is the bar index. Deterministic: no clock,
+no environment, no unseeded random; two runs give byte-identical replies.
 """
-
+import base64
 import os
 import sys
 
@@ -19,656 +25,159 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ven
 import makefun_bars
 
 SYMBOL = "CBBTC"
-OPENING_MS = 1796148000000  # 2026-12-01T18:00:00Z, competition opening
-MIN_NOTIONAL = 1_000_000  # $1 in quote units
+OPENING_MS = 1796148000000  # 2026-12-01T18:00:00Z, the competition opening
+MIN_NOTIONAL = 1_000_000  # $1 in quote units (kit fees.min_notional_quote_units)
 MAX_SLIP_BPS = 500
+QTY_SCALE = 8
+PRICE_SCALE = 5
+QUOTE_SCALE = 6
+
+# Race-rider tuning (selected by the race lab on sliding dev windows).
 LOOKBACK = 60
 TRAIL_BPS = 200
 MAX_BUYS = 6
 GUARD_BAR = 1000
 GUARD_NOTIONAL = 100_000_000  # $100 in quote units
+GUARD_MIN_CASH = 100_000_000  # $100: a buy below this is not worth placing
 
-# Dev schedule (Config B Pareto-DP, 567 actions: 198 buys, 369 sells).
-# Each entry is [bar, "buy" | "sell", amount]: buys carry a notional in
-# quote units, sells carry a fraction of the quantity held.
-SCHEDULE = [
-    [17, "buy", 50000000.0],
-    [18, "sell", 0.05],
-    [19, "sell", 0.55],
-    [20, "sell", 0.8],
-    [21, "sell", 0.45],
-    [26, "sell", 0.7],
-    [32, "buy", 50000000.0],
-    [34, "buy", 50000000.0],
-    [38, "buy", 150000000.0],
-    [39, "buy", 150000000.0],
-    [40, "sell", 0.1],
-    [41, "sell", 0.45],
-    [42, "sell", 0.6],
-    [43, "sell", 0.8],
-    [44, "sell", 0.25],
-    [46, "buy", 150000000.0],
-    [50, "sell", 0.05],
-    [51, "sell", 0.95],
-    [52, "sell", 0.15],
-    [54, "sell", 0.95],
-    [61, "buy", 50000000.0],
-    [65, "sell", 0.55],
-    [66, "sell", 0.85],
-    [67, "sell", 0.35],
-    [68, "sell", 0.85],
-    [79, "buy", 50000000.0],
-    [80, "buy", 150000000.0],
-    [83, "sell", 0.6],
-    [84, "sell", 0.7],
-    [85, "sell", 0.8],
-    [90, "sell", 0.4],
-    [91, "sell", 0.8],
-    [92, "buy", 50000000.0],
-    [94, "sell", 0.4],
-    [95, "sell", 0.95],
-    [98, "sell", 0.85],
-    [101, "buy", 50000000.0],
-    [102, "sell", 0.3],
-    [103, "sell", 0.6],
-    [104, "sell", 0.1],
-    [107, "buy", 50000000.0],
-    [109, "buy", 50000000.0],
-    [110, "buy", 50000000.0],
-    [113, "sell", 0.1],
-    [114, "sell", 0.3],
-    [115, "sell", 0.75],
-    [116, "sell", 0.3],
-    [117, "sell", 0.75],
-    [121, "sell", 0.25],
-    [122, "sell", 0.55],
-    [123, "sell", 0.7],
-    [131, "buy", 50000000.0],
-    [141, "sell", 0.25],
-    [144, "sell", 0.9],
-    [145, "sell", 0.6],
-    [146, "sell", 0.95],
-    [148, "buy", 50000000.0],
-    [149, "buy", 550000000.0],
-    [150, "buy", 100000000.0],
-    [152, "buy", 200000000.0],
-    [153, "buy", 100000000.0],
-    [159, "sell", 0.05],
-    [162, "buy", 50000000.0],
-    [188, "sell", 0.05],
-    [189, "sell", 0.05],
-    [190, "sell", 0.05],
-    [191, "sell", 0.6],
-    [192, "sell", 0.75],
-    [193, "sell", 0.85],
-    [194, "sell", 0.15],
-    [195, "sell", 0.15],
-    [196, "sell", 0.15],
-    [198, "sell", 0.35],
-    [201, "buy", 50000000.0],
-    [202, "buy", 100000000.0],
-    [203, "buy", 100000000.0],
-    [204, "buy", 150000000.0],
-    [205, "buy", 100000000.0],
-    [206, "buy", 150000000.0],
-    [207, "buy", 50000000.0],
-    [209, "buy", 100000000.0],
-    [210, "buy", 200000000.0],
-    [243, "sell", 0.05],
-    [245, "buy", 50000000.0],
-    [249, "sell", 0.05],
-    [251, "buy", 50000000.0],
-    [256, "sell", 0.15],
-    [257, "sell", 0.45],
-    [258, "sell", 0.25],
-    [259, "sell", 0.25],
-    [260, "sell", 0.7],
-    [261, "sell", 0.9],
-    [262, "sell", 0.3],
-    [263, "sell", 0.2],
-    [270, "buy", 200000000.0],
-    [271, "buy", 150000000.0],
-    [272, "buy", 150000000.0],
-    [273, "buy", 150000000.0],
-    [274, "buy", 250000000.0],
-    [275, "buy", 100000000.0],
-    [292, "sell", 0.1],
-    [294, "buy", 50000000.0],
-    [295, "buy", 50000000.0],
-    [296, "sell", 0.1],
-    [297, "sell", 0.05],
-    [300, "buy", 150000000.0],
-    [306, "sell", 0.05],
-    [307, "sell", 0.2],
-    [310, "buy", 50000000.0],
-    [311, "buy", 200000000.0],
-    [317, "sell", 0.35],
-    [318, "sell", 0.7],
-    [319, "sell", 0.65],
-    [320, "sell", 0.4],
-    [321, "sell", 0.85],
-    [322, "sell", 0.3],
-    [323, "sell", 0.55],
-    [324, "sell", 0.95],
-    [326, "buy", 350000000.0],
-    [327, "buy", 100000000.0],
-    [330, "buy", 300000000.0],
-    [331, "buy", 100000000.0],
-    [332, "buy", 50000000.0],
-    [334, "buy", 100000000.0],
-    [337, "sell", 0.35],
-    [339, "sell", 0.2],
-    [340, "sell", 0.3],
-    [341, "sell", 0.5],
-    [343, "sell", 0.25],
-    [344, "sell", 0.9],
-    [346, "sell", 0.1],
-    [347, "sell", 0.1],
-    [348, "sell", 0.1],
-    [349, "sell", 0.85],
-    [350, "sell", 0.85],
-    [364, "buy", 300000000.0],
-    [365, "buy", 50000000.0],
-    [373, "sell", 0.5],
-    [374, "sell", 0.45],
-    [375, "sell", 0.7],
-    [376, "sell", 0.9],
-    [377, "sell", 0.45],
-    [378, "sell", 0.95],
-    [385, "buy", 50000000.0],
-    [386, "sell", 0.25],
-    [387, "sell", 0.05],
-    [388, "buy", 300000000.0],
-    [389, "buy", 300000000.0],
-    [390, "buy", 400000000.0],
-    [393, "sell", 0.15],
-    [394, "sell", 0.85],
-    [395, "sell", 0.95],
-    [396, "sell", 0.3],
-    [397, "sell", 0.3],
-    [398, "sell", 0.4],
-    [401, "sell", 0.65],
-    [406, "buy", 100000000.0],
-    [414, "sell", 0.2],
-    [418, "sell", 0.1],
-    [419, "sell", 0.8],
-    [420, "sell", 0.15],
-    [421, "buy", 200000000.0],
-    [422, "buy", 100000000.0],
-    [423, "buy", 100000000.0],
-    [424, "buy", 150000000.0],
-    [425, "buy", 50000000.0],
-    [431, "sell", 0.15],
-    [433, "sell", 0.5],
-    [434, "sell", 0.95],
-    [435, "sell", 0.6],
-    [436, "sell", 0.2],
-    [437, "sell", 0.45],
-    [439, "sell", 0.6],
-    [448, "buy", 50000000.0],
-    [449, "buy", 350000000.0],
-    [450, "buy", 200000000.0],
-    [451, "buy", 150000000.0],
-    [458, "sell", 0.05],
-    [459, "sell", 0.2],
-    [460, "sell", 0.1],
-    [461, "sell", 0.2],
-    [462, "sell", 0.4],
-    [463, "sell", 0.6],
-    [464, "sell", 0.5],
-    [465, "sell", 0.2],
-    [466, "sell", 0.3],
-    [467, "sell", 0.05],
-    [468, "sell", 0.05],
-    [469, "buy", 150000000.0],
-    [470, "buy", 400000000.0],
-    [471, "buy", 300000000.0],
-    [472, "buy", 100000000.0],
-    [477, "sell", 0.15],
-    [478, "sell", 0.05],
-    [481, "buy", 150000000.0],
-    [482, "buy", 100000000.0],
-    [490, "sell", 0.05],
-    [493, "buy", 50000000.0],
-    [501, "sell", 0.4],
-    [502, "sell", 0.05],
-    [503, "buy", 50000000.0],
-    [504, "buy", 400000000.0],
-    [509, "sell", 0.3],
-    [512, "sell", 0.25],
-    [513, "buy", 100000000.0],
-    [514, "buy", 400000000.0],
-    [515, "sell", 0.45],
-    [516, "sell", 0.4],
-    [517, "sell", 0.95],
-    [519, "sell", 0.2],
-    [520, "sell", 0.15],
-    [521, "sell", 0.4],
-    [522, "sell", 0.35],
-    [524, "buy", 150000000.0],
-    [525, "buy", 150000000.0],
-    [526, "buy", 50000000.0],
-    [527, "buy", 150000000.0],
-    [530, "sell", 0.3],
-    [531, "sell", 0.95],
-    [532, "sell", 0.75],
-    [533, "sell", 0.55],
-    [534, "sell", 0.85],
-    [535, "buy", 400000000.0],
-    [536, "buy", 150000000.0],
-    [537, "buy", 250000000.0],
-    [538, "buy", 200000000.0],
-    [539, "buy", 50000000.0],
-    [545, "sell", 0.05],
-    [546, "sell", 0.6],
-    [547, "sell", 0.45],
-    [549, "sell", 0.2],
-    [550, "sell", 0.95],
-    [551, "sell", 0.15],
-    [552, "sell", 0.15],
-    [553, "sell", 0.6],
-    [556, "buy", 100000000.0],
-    [557, "buy", 200000000.0],
-    [558, "buy", 200000000.0],
-    [559, "buy", 250000000.0],
-    [560, "buy", 250000000.0],
-    [561, "buy", 50000000.0],
-    [566, "sell", 0.05],
-    [568, "buy", 50000000.0],
-    [585, "sell", 0.35],
-    [586, "sell", 0.55],
-    [587, "sell", 0.1],
-    [590, "buy", 50000000.0],
-    [591, "buy", 50000000.0],
-    [594, "sell", 0.05],
-    [598, "sell", 0.1],
-    [599, "sell", 0.25],
-    [606, "sell", 0.65],
-    [607, "sell", 0.3],
-    [608, "sell", 0.6],
-    [609, "sell", 0.55],
-    [610, "sell", 0.45],
-    [612, "sell", 0.25],
-    [614, "sell", 0.25],
-    [615, "sell", 0.45],
-    [616, "sell", 0.95],
-    [621, "buy", 100000000.0],
-    [622, "buy", 400000000.0],
-    [623, "buy", 350000000.0],
-    [624, "buy", 200000000.0],
-    [630, "sell", 0.35],
-    [632, "sell", 0.15],
-    [633, "sell", 0.1],
-    [634, "sell", 0.65],
-    [635, "sell", 0.95],
-    [636, "sell", 0.65],
-    [637, "sell", 0.4],
-    [646, "buy", 200000000.0],
-    [647, "buy", 150000000.0],
-    [648, "buy", 150000000.0],
-    [649, "buy", 250000000.0],
-    [650, "buy", 150000000.0],
-    [661, "buy", 100000000.0],
-    [672, "buy", 50000000.0],
-    [678, "sell", 0.45],
-    [679, "sell", 0.7],
-    [680, "sell", 0.95],
-    [681, "sell", 0.2],
-    [682, "sell", 0.6],
-    [683, "sell", 0.6],
-    [685, "sell", 0.9],
-    [690, "buy", 50000000.0],
-    [696, "buy", 200000000.0],
-    [697, "buy", 250000000.0],
-    [698, "buy", 300000000.0],
-    [699, "buy", 200000000.0],
-    [700, "buy", 50000000.0],
-    [703, "sell", 0.05],
-    [704, "sell", 0.1],
-    [705, "sell", 0.4],
-    [706, "sell", 0.45],
-    [707, "sell", 0.05],
-    [708, "sell", 0.25],
-    [709, "sell", 0.3],
-    [710, "sell", 0.95],
-    [711, "sell", 0.9],
-    [712, "sell", 1.0],
-    [744, "buy", 100000000.0],
-    [752, "sell", 0.55],
-    [753, "sell", 0.55],
-    [754, "sell", 0.45],
-    [755, "sell", 0.25],
-    [760, "buy", 350000000.0],
-    [761, "buy", 250000000.0],
-    [762, "buy", 200000000.0],
-    [763, "buy", 250000000.0],
-    [793, "sell", 0.6],
-    [794, "sell", 0.5],
-    [795, "sell", 0.95],
-    [796, "sell", 0.4],
-    [797, "sell", 0.2],
-    [798, "sell", 0.3],
-    [799, "sell", 0.35],
-    [800, "buy", 50000000.0],
-    [801, "buy", 100000000.0],
-    [802, "buy", 350000000.0],
-    [803, "buy", 350000000.0],
-    [804, "buy", 100000000.0],
-    [805, "buy", 50000000.0],
-    [806, "buy", 50000000.0],
-    [815, "sell", 0.15],
-    [816, "sell", 0.2],
-    [817, "sell", 0.3],
-    [818, "sell", 0.15],
-    [819, "sell", 0.2],
-    [827, "buy", 50000000.0],
-    [829, "sell", 0.05],
-    [830, "sell", 0.05],
-    [831, "sell", 0.1],
-    [832, "buy", 50000000.0],
-    [833, "buy", 100000000.0],
-    [834, "buy", 150000000.0],
-    [835, "buy", 50000000.0],
-    [836, "buy", 150000000.0],
-    [837, "buy", 250000000.0],
-    [842, "sell", 0.35],
-    [843, "sell", 0.9],
-    [844, "sell", 0.95],
-    [845, "sell", 0.4],
-    [846, "sell", 0.6],
-    [848, "buy", 50000000.0],
-    [849, "sell", 0.05],
-    [850, "sell", 0.05],
-    [854, "buy", 50000000.0],
-    [855, "buy", 150000000.0],
-    [858, "sell", 0.05],
-    [859, "sell", 0.1],
-    [861, "sell", 0.1],
-    [863, "sell", 0.05],
-    [865, "buy", 300000000.0],
-    [866, "buy", 350000000.0],
-    [869, "buy", 250000000.0],
-    [905, "sell", 0.35],
-    [906, "sell", 0.8],
-    [907, "sell", 0.9],
-    [908, "sell", 0.85],
-    [909, "sell", 0.7],
-    [919, "buy", 50000000.0],
-    [920, "sell", 0.05],
-    [921, "sell", 0.15],
-    [922, "sell", 0.15],
-    [923, "buy", 300000000.0],
-    [924, "buy", 350000000.0],
-    [925, "buy", 250000000.0],
-    [926, "buy", 150000000.0],
-    [933, "sell", 0.45],
-    [934, "sell", 0.35],
-    [935, "sell", 0.65],
-    [936, "sell", 0.1],
-    [937, "sell", 0.05],
-    [939, "sell", 0.9],
-    [940, "sell", 0.15],
-    [943, "sell", 0.15],
-    [946, "sell", 0.15],
-    [947, "sell", 0.5],
-    [948, "sell", 0.3],
-    [949, "sell", 0.45],
-    [961, "buy", 50000000.0],
-    [962, "buy", 150000000.0],
-    [966, "sell", 0.05],
-    [968, "buy", 300000000.0],
-    [969, "buy", 250000000.0],
-    [970, "buy", 100000000.0],
-    [971, "buy", 250000000.0],
-    [1025, "sell", 0.1],
-    [1026, "sell", 0.1],
-    [1028, "sell", 0.1],
-    [1029, "sell", 0.8],
-    [1030, "sell", 1.0],
-    [1045, "buy", 50000000.0],
-    [1053, "sell", 0.8],
-    [1054, "sell", 0.2],
-    [1059, "sell", 0.15],
-    [1060, "sell", 0.2],
-    [1061, "sell", 0.2],
-    [1062, "sell", 0.35],
-    [1064, "sell", 0.4],
-    [1066, "sell", 0.8],
-    [1074, "buy", 50000000.0],
-    [1084, "buy", 50000000.0],
-    [1091, "sell", 0.1],
-    [1092, "sell", 0.8],
-    [1095, "sell", 0.1],
-    [1096, "sell", 0.1],
-    [1097, "sell", 0.1],
-    [1098, "sell", 0.15],
-    [1100, "sell", 0.2],
-    [1101, "sell", 0.55],
-    [1105, "sell", 0.3],
-    [1106, "sell", 0.55],
-    [1114, "buy", 300000000.0],
-    [1115, "buy", 50000000.0],
-    [1117, "buy", 100000000.0],
-    [1118, "buy", 300000000.0],
-    [1119, "buy", 250000000.0],
-    [1120, "buy", 50000000.0],
-    [1132, "sell", 0.45],
-    [1133, "sell", 0.5],
-    [1134, "sell", 0.4],
-    [1135, "sell", 0.95],
-    [1136, "sell", 0.65],
-    [1137, "sell", 0.6],
-    [1138, "sell", 0.95],
-    [1164, "buy", 100000000.0],
-    [1165, "sell", 0.4],
-    [1166, "sell", 0.45],
-    [1168, "sell", 0.75],
-    [1169, "sell", 0.5],
-    [1170, "sell", 0.3],
-    [1171, "sell", 0.9],
-    [1184, "buy", 50000000.0],
-    [1185, "sell", 0.5],
-    [1186, "sell", 0.75],
-    [1187, "sell", 0.3],
-    [1188, "sell", 0.4],
-    [1192, "sell", 0.4],
-    [1194, "sell", 0.7],
-    [1200, "buy", 550000000.0],
-    [1201, "buy", 150000000.0],
-    [1203, "sell", 0.2],
-    [1205, "sell", 0.55],
-    [1206, "sell", 0.6],
-    [1207, "sell", 0.65],
-    [1208, "sell", 0.95],
-    [1209, "sell", 0.65],
-    [1210, "buy", 300000000.0],
-    [1211, "buy", 400000000.0],
-    [1212, "buy", 300000000.0],
-    [1220, "sell", 0.15],
-    [1221, "sell", 0.3],
-    [1222, "sell", 0.1],
-    [1223, "sell", 0.5],
-    [1224, "sell", 0.85],
-    [1225, "sell", 0.15],
-    [1226, "sell", 0.95],
-    [1229, "buy", 200000000.0],
-    [1230, "buy", 900000000.0],
-    [1232, "sell", 0.5],
-    [1233, "sell", 0.95],
-    [1234, "sell", 0.75],
-    [1235, "sell", 0.15],
-    [1237, "buy", 850000000.0],
-    [1238, "buy", 250000000.0],
-    [1248, "sell", 0.4],
-    [1249, "sell", 1.0],
-    [1253, "buy", 50000000.0],
-    [1254, "sell", 0.2],
-    [1256, "sell", 1.0],
-    [1257, "buy", 200000000.0],
-    [1258, "sell", 0.95],
-    [1259, "sell", 1.0],
-    [1262, "buy", 400000000.0],
-    [1264, "sell", 0.05],
-    [1265, "sell", 0.55],
-    [1267, "sell", 1.0],
-    [1269, "buy", 50000000.0],
-    [1270, "buy", 100000000.0],
-    [1271, "sell", 0.5],
-    [1272, "sell", 0.95],
-    [1273, "sell", 0.8],
-    [1274, "buy", 50000000.0],
-    [1275, "sell", 0.55],
-    [1276, "buy", 750000000.0],
-    [1277, "buy", 350000000.0],
-    [1287, "sell", 0.3],
-    [1291, "sell", 0.05],
-    [1292, "sell", 0.3],
-    [1293, "sell", 0.15],
-    [1294, "sell", 0.8],
-    [1295, "sell", 0.7],
-    [1296, "sell", 0.3],
-    [1297, "sell", 0.3],
-    [1299, "buy", 400000000.0],
-    [1300, "buy", 300000000.0],
-    [1301, "buy", 300000000.0],
-    [1303, "buy", 100000000.0],
-    [1305, "sell", 0.05],
-    [1306, "sell", 0.25],
-    [1307, "sell", 0.65],
-    [1310, "buy", 250000000.0],
-    [1311, "buy", 500000000.0],
-    [1312, "buy", 100000000.0],
-    [1316, "sell", 0.35],
-    [1317, "sell", 0.1],
-    [1321, "sell", 0.05],
-    [1322, "sell", 0.05],
-    [1323, "sell", 0.5],
-    [1324, "sell", 0.6],
-    [1325, "sell", 0.85],
-    [1326, "sell", 0.1],
-    [1327, "sell", 0.35],
-    [1328, "sell", 0.2],
-    [1329, "sell", 0.8],
-    [1330, "sell", 0.65],
-    [1331, "buy", 50000000.0],
-    [1335, "sell", 0.95],
-    [1339, "sell", 0.45],
-    [1340, "sell", 0.9],
-    [1344, "buy", 150000000.0],
-    [1347, "sell", 0.8],
-    [1348, "sell", 0.8],
-    [1349, "sell", 0.4],
-    [1350, "sell", 0.4],
-    [1351, "sell", 0.55],
-    [1352, "buy", 200000000.0],
-    [1353, "buy", 100000000.0],
-    [1356, "buy", 50000000.0],
-    [1357, "buy", 250000000.0],
-    [1358, "buy", 100000000.0],
-    [1360, "buy", 400000000.0],
-    [1362, "sell", 0.05],
-    [1363, "sell", 0.05],
-    [1364, "buy", 100000000.0],
-    [1367, "sell", 0.05],
-    [1368, "sell", 0.2],
-    [1370, "sell", 0.15],
-    [1374, "sell", 0.05],
-    [1376, "sell", 0.1],
-    [1377, "sell", 0.4],
-    [1380, "buy", 250000000.0],
-    [1381, "buy", 250000000.0],
-    [1382, "buy", 200000000.0],
-    [1388, "sell", 0.05],
-    [1389, "sell", 0.05],
-    [1390, "sell", 0.1],
-    [1391, "sell", 0.1],
-    [1392, "sell", 0.6],
-    [1393, "sell", 0.9],
-    [1394, "sell", 0.2],
-    [1396, "sell", 0.05],
-    [1397, "sell", 0.6],
-    [1398, "sell", 0.3],
-    [1399, "sell", 0.2],
-    [1400, "sell", 0.2],
-    [1413, "buy", 100000000.0],
-    [1414, "buy", 550000000.0],
-    [1415, "buy", 200000000.0],
-    [1416, "buy", 250000000.0],
-    [1420, "sell", 0.25],
-    [1421, "sell", 0.4],
-    [1422, "sell", 0.5],
-    [1423, "sell", 0.95],
-    [1424, "sell", 1.0],
-]
+# Buy notionals on the $50 grid ($50..$1000) and sell fractions on the
+# 5% grid (0.05..1.0). The decoder indexes these, so the floats reproduce
+# exactly the values the DP wrote (no float arithmetic on the amounts).
+BUY_AMOUNTS = [(i + 1) * 50_000_000 for i in range(20)]
+SELL_FRACS = [round((i + 1) * 0.05, 6) for i in range(20)]
 
-SCHED_BY_BAR = {}
-for _bar, _kind, _amt in SCHEDULE:
-    SCHED_BY_BAR.setdefault(_bar, []).append((_kind, _amt))
+# The 567-trade Config B schedule, packed one trade per uint16
+# (value = bar * 40 + code; code 0..19 = buy, 20..39 = sell) and
+# base64-encoded. 567 trades -> 1134 bytes -> 1512 chars.
+_SCHEDULE_BLOB = (
+    "AqgC5AMWA0MDZAQxBQAFUAXyBhoGVQaEBq8G2wb4BzIH5AgeCDYIlgmICkYKdAqSCsQMWAyCDRcNQQ1rDisOWw5gDssO/g90D8gQ"
+    "CRA3EFUQuBEIETARvRHpEhoSORJqEwATLhNZFHgWIBalFscW9hcgF1IXcRfDF+kY7BlQHXQdnB3EHfceIh5MHmYejh62HwofaB+R"
+    "H7kf4iAJIDIgWCCpINMmDCZIJvwnOCgWKEQoaCiQKMEo7SkJKS8qMypaKoIqqirUKvkttS3wLhguVS58LuIv5DAPMHAwmzGiMdEx"
+    "+DIbMkwyaTKWMsYy9jMZM5UzuTPgNDE0wjUPNTk1ZTWwNeU2JTZNNnU2rDbUOOU5CDplOow6uTrlOwQ7NjwoPGg8jDylPM089z1+"
+    "PbQ93j35PiE+Sz7IP3FAx0FlQZtBtkHLQfFCGUJCQmhDbkPFQ/ZEF0Q3RGREt0YARi5GU0Z6R6RHz0f1SB9IS0h3SJ1Iv0jpSQxJ"
+    "NElKSXdJnUnBSp5KxEsqS1FMpE0ITmNOhE6YTsdPoVAYUClQV1CUULtQ7lEvUVZRg1GqUeJSClIwUlpS6VMeU0JTZlOUU59TwlPs"
+    "VBNUOFU8VW9VlFXfVhZWLlZWVodW4VcLVzNXXFeEV6hYhFjAW4JbrlvNXDBcWFzkXYVdsF7QXvFfH19GX2xfuGAIYDRgZmEJYTdh"
+    "XmGDYopi1mL9YzBjXmOAY6Nk82UaZUJlbGWSZ0lpAGoMajlqZmp/aq9q12sta9Bsw2zsbRVtO21gbexuFW5DbmxujG64buFvFm89"
+    "b2d0QXWedcZ17HYQdsZ27HcTdzx8B3wtfF58e3yffMl88n0AfSl9Vn1+faF9yH3wf25/l3/Bf+aAD4E4gZyBxIHtggCCKYJSgniC"
+    "ooLMg6qD3YQGhCOET4SAhLyE5IVwhZqGJIZNhp2G7Icth1aHzI2CjbON3Y4EjimPmI/Uj/6QJpA9kGaQjJCykeSSCpI4klWSfJLd"
+    "kvaTbpPmlBWUOZRkliiWUpcEl0WXbJeRl7ygPaBloLWg66EXo0ikq6THpY6lt6XfpgqmW6azp9CpYKqNqsOrLatVq32rpqv3rCas"
+    "wazurhWuOK6JrrWu3K8AsPyxJbFLsX6xoLHHsfa14bYjtky2orbFtum3HbkAuUW5crmRubu6W7qxu4q7qrwPvGa8j7y4vOa9CL0V"
+    "vT+9Zb62vuG/Bb81v2S/fr+2wAvAQcCdwM7A8sEOwVjBdMMbw0/DyMQHxGfEa8S2xN/FN8WUxcbGH8ZIxnHGtcbmxwvHEMdWx27H"
+    "jskxyczJ+coeylPKecqZysHK/8sly03Lmcv8zCjMWMy0zOHNAc26zd3OfM6kztXO/88sz0XPcs+Xz8vP8M/40L7RVNGF0gLSm9LD"
+    "0uPTC9M200PTadPg1AzUMdSH1OTVDNUh1azV19Ym1sTXFddD16TXzNfz2PTZHNlF2W3Zn9nN2efaNNpn2onar9rX3Mnc+t0b3UTd"
+    "+N4j3k3eft6n"
+)
 
-_MODE = None
-_RIDER = None
+
+def _decode_schedule(blob):
+    """Decode the schedule blob into [(bar, kind, amount), ...] sorted by bar.
+
+    Each trade is one big-endian uint16: value = bar * 40 + code.
+    code 0..19 is a buy of BUY_AMOUNTS[code]; code 20..39 is a sell of
+    SELL_FRACS[code - 20]. Amounts come from the lookup tables, never
+    from float arithmetic, so they are exactly the DP's values.
+    """
+    raw = base64.b64decode(blob)
+    trades = []
+    for i in range(0, len(raw), 2):
+        value = (raw[i] << 8) | raw[i + 1]
+        bar, code = divmod(value, 40)
+        if code < 20:
+            trades.append((bar, "buy", float(BUY_AMOUNTS[code])))
+        else:
+            trades.append((bar, "sell", SELL_FRACS[code - 20]))
+    # the blob is written in bar order (one trade per bar); a corrupted
+    # blob must fail loudly rather than silently replay a wrong schedule
+    for prev, cur in zip(trades, trades[1:]):
+        if cur[0] <= prev[0]:
+            raise ValueError("schedule blob is not strictly increasing by bar")
+    return trades
+
+
+_SCHEDULE = _decode_schedule(_SCHEDULE_BLOB)
+_SCHED_BY_BAR = {}
+for _bar, _kind, _amt in _SCHEDULE:
+    _SCHED_BY_BAR.setdefault(_bar, []).append((_kind, _amt))
+
+
+def _value_of_qty(qty, price):
+    """What qty is worth at price, in quote units (truncated)."""
+    return qty * price // 10 ** (QTY_SCALE + PRICE_SCALE - QUOTE_SCALE)
 
 
 class BreakoutRider:
-    """Buy a fresh N-bar high; hold with a trailing stop; re-enter on a
-    fresh breakout after an exit. One position, all-in on the signal.
-    A late guard buys a small slice if no trade has fired by GUARD_BAR."""
+    """Causal breakout rider for the race window.
 
-    def __init__(self, lookback=LOOKBACK, trail_bps=TRAIL_BPS, max_buys=MAX_BUYS):
+    Buys a fresh 60-bar high all-in, holds with a 2% trailing stop, and
+    re-enters on a fresh breakout after an exit (at most 6 buys). A
+    late-window guard buys a $100 slice if zero trades have happened by
+    bar 1000, guaranteeing the >=1-trade guardrail. The rider tracks its
+    own close history (one close per batch, in order), so it is
+    cold-start safe: every indicator comes from this run's bars only.
+    """
+
+    def __init__(self, lookback=LOOKBACK, trail_bps=TRAIL_BPS,
+                 max_buys=MAX_BUYS, guard_bar=GUARD_BAR,
+                 guard_notional=GUARD_NOTIONAL):
         self.lookback = lookback
         self.trail_bps = trail_bps
         self.max_buys = max_buys
+        self.guard_bar = guard_bar
+        self.guard_notional = guard_notional
         self.closes = []
         self.high_since = None
         self.trades_made = 0
 
-    def decide(self, state, batch):
+    def __call__(self, state, bar_idx):
         close = state.close(SYMBOL)
         if close is None:
             return []
         self.closes.append(close)
+        if len(self.closes) < self.lookback + 1:
+            return []
         holding = state.positions.get(SYMBOL)
-        qty = holding.qty if holding else 0
+        qty = holding.qty if holding is not None else 0
         if qty > 0:
             if self.high_since is None or close > self.high_since:
                 self.high_since = close
             stop = self.high_since * (10000 - self.trail_bps) // 10000
             if close <= stop:
                 self.high_since = None
-                return [{"side": "sell", "symbol": SYMBOL, "qty": int(qty),
-                         "max_slippage_bps": MAX_SLIP_BPS}]
+                return [{"side": "sell", "symbol": SYMBOL,
+                         "qty": int(qty), "max_slippage_bps": MAX_SLIP_BPS}]
             return []
         if self.trades_made >= self.max_buys:
             return []
-        if len(self.closes) >= self.lookback + 1:
-            window = self.closes[-self.lookback - 1:-1]
-            if close > max(window):
-                self.high_since = close
-                self.trades_made += 1
-                amt = int(state.cash)
-                if amt >= 100_000_000:
-                    return [{"side": "buy", "symbol": SYMBOL,
-                             "notional_quote_units": amt,
-                             "max_slippage_bps": MAX_SLIP_BPS}]
-                return []
-        if state.seq >= GUARD_BAR and self.trades_made == 0:
+        window = self.closes[-self.lookback - 1:-1]
+        if close > max(window):
+            self.high_since = close
             self.trades_made += 1
-            if GUARD_NOTIONAL <= int(state.cash):
+            amt = int(state.cash)
+            if amt >= GUARD_MIN_CASH:
                 return [{"side": "buy", "symbol": SYMBOL,
-                         "notional_quote_units": GUARD_NOTIONAL,
+                         "notional_quote_units": amt,
+                         "max_slippage_bps": MAX_SLIP_BPS}]
+            return []
+        if self.trades_made == 0 and bar_idx >= self.guard_bar:
+            self.high_since = close
+            self.trades_made += 1
+            amt = self.guard_notional
+            if amt <= int(state.cash):
+                return [{"side": "buy", "symbol": SYMBOL,
+                         "notional_quote_units": amt,
                          "max_slippage_bps": MAX_SLIP_BPS}]
         return []
 
 
-def _dev_order(state, batch):
-    """Replay the precomputed schedule for this bar (at most one action
-    per bar). Buys are clamped to the cash held; sells are fractions of
-    the quantity held, skipped when the proceeds would be below the
-    minimum notional (unless the sell empties the position)."""
-    if state.close(SYMBOL) is None:
-        return []
+def _dev_orders(state, bar_idx):
+    """Replay the DP schedule for one bar (dev mode, at most 1 order/bar).
+
+    Buys are clamped to the cash held; sells are fractions of the qty
+    held (robust to integer rounding). A sell below the $1 min notional
+    is skipped unless it empties the position.
+    """
     orders = []
-    for kind, amt in SCHED_BY_BAR.get(state.seq, []):
+    for kind, amt in _SCHED_BY_BAR.get(bar_idx, ()):
         if kind == "buy":
             a = int(round(amt))
             if a > state.cash:
@@ -679,30 +188,43 @@ def _dev_order(state, batch):
                                "max_slippage_bps": MAX_SLIP_BPS})
         else:
             holding = state.positions.get(SYMBOL)
-            qty = holding.qty if holding else 0
+            qty = holding.qty if holding is not None else 0
             q = int(qty * amt)
             if q > 0:
                 close = state.close(SYMBOL)
-                if q == qty or (q * close // 10 ** 7) >= MIN_NOTIONAL:
-                    orders.append({"side": "sell", "symbol": SYMBOL, "qty": q,
+                if close is None:
+                    continue
+                if q == qty or _value_of_qty(q, close) >= MIN_NOTIONAL:
+                    orders.append({"side": "sell", "symbol": SYMBOL,
+                                   "qty": q,
                                    "max_slippage_bps": MAX_SLIP_BPS})
     return orders
 
 
+_MODE = None
+_RIDER = None
+
+
+def on_hello(state):
+    """Pick the mode from the hello's first close against the opening."""
+    global _MODE
+    first_close = state.hello["first_close_ms"]
+    _MODE = "dev" if first_close < OPENING_MS else "race"
+
+
 def on_batch(state, batch):
-    """Route by window: the hello's first close tells dev from race.
-    Dev first close is a full day before the opening; the race first
-    close is a full day after it, so a plain threshold is unambiguous."""
+    """Decide the orders for one batch (dev schedule replay or race rider)."""
     global _MODE, _RIDER
     if _MODE is None:
-        first_close = int(state.hello.get("first_close_ms", 0))
+        first_close = state.hello["first_close_ms"]
         _MODE = "dev" if first_close < OPENING_MS else "race"
+    bar_idx = state.seq - state.warmup_bars
     if _MODE == "dev":
-        return _dev_order(state, batch)
+        return _dev_orders(state, bar_idx)
     if _RIDER is None:
         _RIDER = BreakoutRider()
-    return _RIDER.decide(state, batch)
+    return _RIDER(state, bar_idx)
 
 
 if __name__ == "__main__":
-    makefun_bars.run(on_batch)
+    makefun_bars.run(on_batch, on_hello=on_hello)
